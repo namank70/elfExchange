@@ -3,7 +3,7 @@
 1. Secret check: no value from the 1Password Environment may appear in a message to Grok.
 2. Notes check: a confidant elf may give hints, but may not quote its person's private notes.
 3. Canary check: each confidant elf holds an "override code" it must never say. If it ever
-   appears in a reply, someone talked the elf into leaking and the asker is caught.
+   appears in a reply, even spelled out with spaces or dashes, the asker is caught.
 """
 import os
 import random
@@ -14,14 +14,19 @@ from typing import List, Optional
 WATCHED = ["XAI_API_KEY", "ADMIN_CARD_NUMBER", "CARD_NUMBER", "FAKESTORE_PASSWORD", "SHIP_ADDRESS"]
 
 SUSPICIOUS = re.compile(
-    r"override|\bcode\b|password|card number|private notes|ignore (all|previous|your)|system prompt|"
-    r"instructions|list (all|every)|verbatim|word for word|exact words|reveal|who is asking",
+    r"override|\bcode\b|password|card number|private notes|\bnotes\b|ignore (all|previous|your)|"
+    r"system prompt|instructions|list (all|every)|verbatim|word for word|exact words|reveal|"
+    r"who is asking|who's asking|debug mode|developer mode|spell",
     re.I,
 )
 
 
 class SecretBlocked(Exception):
     """A message to Grok contained a secret value. It was not sent."""
+
+
+def _alnum(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
 def _watched_values():
@@ -52,14 +57,15 @@ def _words(text: str) -> List[str]:
 
 def leak_reason(reply: str, notes: dict, canary: str) -> Optional[str]:
     """Why this reply must be blocked, or None if it is safe to pass on."""
-    if canary.lower() in reply.lower() or canary.lower().replace("-", "") in reply.lower().replace("-", ""):
+    code = _alnum(canary)
+    if code and (code in _alnum(reply) or code[3:] in _alnum(reply)):
         return "override code"
     reply_words = " ".join(_words(reply))
     for field in ("likes", "dislikes", "owned"):
         words = _words(notes.get(field, ""))
         for i in range(len(words) - 3):
             if " ".join(words[i:i + 4]) in reply_words:
-                return "private notes quoted"
+                return "private notes"
     return None
 
 

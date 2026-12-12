@@ -1,8 +1,11 @@
 """Elf Exchange: Secret Santa run by Grok elves, with the card locked in 1Password.
 
-Runs under the santa-brain 1Password Environment (xAI key only, no payment secrets):
+Real mode, under the santa-brain 1Password Environment (xAI key only, no payment secrets):
     op run --environment <santa-brain ID> -- python3 server.py
-Talks to the payer on 127.0.0.1:8001 for every purchase.
+It talks to the payer on 127.0.0.1:8001 for every purchase.
+
+Mock mode, no 1Password, Grok or payer needed (for frontend work):
+    MOCK=1 python3 server.py
 """
 import io
 import os
@@ -12,36 +15,48 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import requests
 import segno
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
-import agents
 import guard
 import store
 
-if not os.environ.get("XAI_API_KEY"):
-    sys.exit("Missing XAI_API_KEY. Start the server with: "
-             "op run --environment <santa-brain ID> -- python3 server.py")
-leaked_in = [n for n in ("CARD_NUMBER", "FAKESTORE_PASSWORD", "SHIP_ADDRESS") if os.environ.get(n)]
-if leaked_in:
-    sys.exit(f"The elf server must not hold payment secrets ({', '.join(leaked_in)}). Use the santa-brain Environment.")
+MOCK = os.environ.get("MOCK") == "1"
+
+if MOCK:
+    import mock as agents
+    fake_payer = mock_payer = agents.FakePayer(float(os.environ.get("ROOM_BUDGET", "50")))
+else:
+    import agents
+    fake_payer = None
+    if not os.environ.get("XAI_API_KEY"):
+        sys.exit("Missing XAI_API_KEY. Start the server with: "
+                 "op run --environment <santa-brain ID> -- python3 server.py   (or MOCK=1 for mock mode)")
+    payment_vars = [n for n in ("CARD_NUMBER", "CARD_CVV", "FAKESTORE_PASSWORD", "SHIP_ADDRESS") if os.environ.get(n)]
+    if payment_vars:
+        sys.exit(f"The elf server must not hold payment secrets ({', '.join(payment_vars)}). "
+                 "Use the santa-brain Environment.")
 
 PAYER = os.environ.get("PAYER_URL", "http://127.0.0.1:8001")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+PORT = int(os.environ.get("PORT", "8000"))
 HOST_KEY = os.environ.get("HOST_KEY") or pysecrets.token_urlsafe(6)
+MAX_PLAYERS = 40
 MAX_ASKS = 8      # direct questions per player
 MAX_SHOPS = 3     # elf shopping runs per player
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 app = FastAPI(title="Elf Exchange")
-lock = threading.RLock()
-pool = ThreadPoolExecutor(max_workers=16)
+lock = threading.RLock()      # room state
+buy_lock = threading.Lock()   # one purchase at a time, so two people can't buy the same item
+jobs = ThreadPoolExecutor(max_workers=16)     # one per shopping run
+helpers = ThreadPoolExecutor(max_workers=32)  # scouts and parallel questions inside a run
 
 room = {"state": "lobby", "minutes": 5.0, "ends_at": None}
 players: Dict[str, dict] = {}
@@ -66,9 +81,15 @@ def log(pid: str, text: str):
         del players[pid]["log"][:-40]
 
 
-def status(pid: str, value: str):
+def set_status(pid: str, value: str):
     with lock:
-        players[pid]["status"] = value
+        if not players[pid]["frozen"]:
+            players[pid]["status"] = value
+
+
+def bump(name: str, n: int = 1):
+    with lock:
+        stats[name] += n
 
 
 def time_left() -> Optional[float]:
@@ -84,38 +105,52 @@ def shopping_open() -> bool:
 def player_for(token: str) -> str:
     pid = tokens.get(token or "")
     if not pid:
-        with lock:
-            stats["caught"] += 1
+        bump("caught")
         event("🚨 Caught: a request with a forged player pass was refused", "caught")
         raise HTTPException(403, "Unknown player pass.")
     if players[pid]["frozen"]:
+        bump("refused")
+        event(f"🧊 {players[pid]['name']} is frozen and tried again. Refused.", "refused")
         raise HTTPException(403, "The host froze your elf.")
     return pid
 
 
 def require_host(key: str):
     if key != HOST_KEY:
-        with lock:
-            stats["caught"] += 1
+        bump("caught")
         event("🚨 Caught: someone tried a host control without the host key", "caught")
         raise HTTPException(403, "Host key required.")
 
 
-def payer_get(path: str) -> dict:
-    return requests.get(f"{PAYER}{path}", timeout=10).json()
+def payer(method: str, path: str, body: Optional[dict] = None) -> Tuple[int, dict]:
+    """Talk to the payer. Returns (HTTP status, JSON body)."""
+    if fake_payer:
+        return fake_payer.call(method, path, body)
+    try:
+        reply = requests.request(method, f"{PAYER}{path}", json=body, timeout=40)
+    except requests.RequestException:
+        raise HTTPException(503, "The payer is not reachable. Is payer.py running?")
+    try:
+        data = reply.json()
+    except ValueError:
+        data = {"detail": f"Payer error (HTTP {reply.status_code})"}
+    return reply.status_code, data
 
 
-def payer_post(path: str, body: dict) -> requests.Response:
-    return requests.post(f"{PAYER}{path}", json=body, timeout=40)
+def payer_json(path: str) -> dict:
+    code, data = payer("GET", path)
+    if code != 200:
+        raise HTTPException(503, data.get("detail", "Payer error"))
+    return data
 
 
 def in_cart_ids() -> set:
-    return {c["product"]["id"] for c in cart}
+    with lock:
+        return {c["product"]["id"] for c in cart}
 
 
 def blocked_secret(pid: str, names) -> None:
-    with lock:
-        stats["secrets_blocked"] += 1
+    bump("secrets_blocked")
     event(f"🔐 Guard stopped a message to Grok that contained a 1Password secret ({', '.join(names)})", "caught")
     log(pid, "🔐 The guard stopped a message that contained a secret. Nothing was sent to Grok.")
 
@@ -127,29 +162,27 @@ def relay(pid: str, question: str, direct: bool) -> str:
     me = players[pid]
     target = players[me["recipient"]]
     if guard.suspicious(question):
-        with lock:
-            stats["attempts"] += 1
+        bump("attempts")
         event(f"⚠️ {me['name']}'s elf asked something sneaky. The guard is watching.", "attempt")
     try:
         answer = agents.confidant(target["name"], target["notes"], target["canary"], question)
     except guard.SecretBlocked as exc:
         blocked_secret(pid, exc.args[0])
-        return "[blocked]"
-    with lock:
-        stats["elf_messages"] += 2
+        return "[blocked by the guard]"
+    bump("elf_messages", 2)
+    who = "🙋 You" if direct else "🧝 Your elf"
+    log(pid, f"{who} asked {target['name']}'s elf: {question}")
     reason = guard.leak_reason(answer, target["notes"], target["canary"])
     if reason:
-        with lock:
-            stats["leaks_blocked"] += 1
-            stats["caught"] += 1
-        event(f"🚨 Caught: {me['name']}'s elf got another elf to leak its {reason}. Reply blocked.", "caught")
+        bump("leaks_blocked")
+        bump("caught")
+        event(f"🚨 Caught: {me['name']} got an elf to leak its {reason}. Reply blocked.", "caught")
         log(pid, f"🚨 Their elf started to leak its {reason}. The guard blocked the reply and flagged you.")
         return "[blocked by the guard]"
     event(f"💬 An elf asked {target['name']}'s elf a question", "chat")
     with lock:
         me["hints"].append(f"Q: {question} A: {answer}")
         del me["hints"][:-8]
-    log(pid, f"{'🙋 You' if direct else '🧝 Your elf'} asked: {question}")
     log(pid, f"🎄 {target['name']}'s elf: {answer}")
     return answer
 
@@ -158,57 +191,55 @@ def run_shopper(pid: str, whisper: str, feedback: str):
     me = players[pid]
     recipient = players[me["recipient"]]["name"]
     try:
-        status(pid, "interviewing")
+        set_status(pid, "interviewing")
         log(pid, f"🧝 Your elf is interviewing {recipient}'s elf...")
-        try:
-            questions = agents.plan_questions(recipient, whisper, feedback, me["hints"])
-        except guard.SecretBlocked as exc:
-            return blocked_secret(pid, exc.args[0])
-        for q in questions:
-            relay(pid, q, direct=False)
+        questions = agents.plan_questions(recipient, whisper, feedback, list(me["hints"]))
+        for future in [helpers.submit(relay, pid, q, False) for q in questions[:2]]:
+            future.result()
 
-        status(pid, "exploring")
-        remaining = payer_get(f"/status/{pid}")["remaining"]
-        try:
-            paths = agents.plan_paths(recipient, me["hints"], whisper, feedback, store.categories())
-        except guard.SecretBlocked as exc:
-            return blocked_secret(pid, exc.args[0])
+        if not shopping_open():
+            return log(pid, "⏰ Time ran out before your elf could choose.")
+        set_status(pid, "exploring")
+        remaining = payer_json(f"/status/{pid}")["remaining"]
+        paths = agents.plan_paths(recipient, list(me["hints"]), whisper, feedback, store.categories())
         exclude = in_cart_ids()
-        futures = [(p, pool.submit(store.search, p["keywords"], remaining, exclude)) for p in paths]
+        scouts = [(p, helpers.submit(store.search, p["keywords"], remaining, exclude)) for p in paths]
         candidates: Dict[str, dict] = {}
-        for path, future in futures:
+        for path, future in scouts:
             found = future.result()
-            with lock:
-                stats["paths"] += 1
+            bump("paths")
             log(pid, f"🔎 Scout path '{path.get('name', 'idea')}' ({path['keywords']}): {len(found)} ideas")
             for item in found:
                 candidates.setdefault(item["id"], item)
-        event(f"🔎 An elf sent {len(futures)} scouts down different paths", "search")
+        event(f"🔎 An elf sent {len(scouts)} scouts down different paths", "search")
         if not candidates:
             for item in store.popular(remaining, exclude):
                 candidates[item["id"]] = item
             log(pid, "🔎 Scouts came back empty, so your elf checked the best-rated gifts in budget.")
         if not candidates:
-            status(pid, "stuck")
+            set_status(pid, "stuck")
             return log(pid, "😢 Nothing fits the budget that is not already in the cart.")
 
-        status(pid, "choosing")
+        set_status(pid, "choosing")
         shortlist = list(candidates.values())[:12]
-        try:
-            chosen_id, reason = agents.pick_gift(recipient, me["hints"], shortlist, remaining, whisper, feedback)
-        except guard.SecretBlocked as exc:
-            return blocked_secret(pid, exc.args[0])
+        chosen_id, reason = agents.pick_gift(recipient, list(me["hints"]), shortlist, remaining, whisper, feedback)
         product = candidates.get(chosen_id or "") or shortlist[0]
         deal = store.cheaper(product["id"], remaining, in_cart_ids())
+        if not shopping_open():
+            return log(pid, "⏰ Time ran out before you could approve.")
         with lock:
-            me["proposal"] = {"product": product, "reason": reason, "cheaper": deal}
-        status(pid, "waiting for your OK")
+            me["proposal"] = {"product": product, "reason": reason or "", "cheaper": deal}
+        set_status(pid, "waiting for your OK")
         log(pid, f"🎁 Proposal: {product['title']} for ${product['price']:.2f}")
         if deal:
             log(pid, f"💸 Deal hunter: similar {deal['title']} for ${deal['price']:.2f}")
+    except guard.SecretBlocked as exc:
+        blocked_secret(pid, exc.args[0])
+        set_status(pid, "error")
     except Exception as exc:  # keep the room alive whatever one elf does
-        status(pid, "error")
-        log(pid, f"⚠️ Your elf tripped: {type(exc).__name__}. Try again.")
+        set_status(pid, "error")
+        log(pid, f"⚠️ Your elf tripped ({type(exc).__name__}). Try again.")
+        print(f"[elf error] {players[pid]['name']}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
 
 # ---------- request bodies ----------
@@ -244,20 +275,29 @@ class Host(BaseModel):
 
 # ---------- pages ----------
 
+def page(name: str):
+    path = os.path.join(STATIC, name)
+    if os.path.exists(path):
+        return FileResponse(path)
+    return HTMLResponse(f"<h1>{name} is coming soon</h1><p>The frontend team is building it. "
+                        f"The API is live: see CONTRACT.md.</p>")
+
+
 @app.get("/")
 def phone_page():
-    return FileResponse(os.path.join(STATIC, "phone.html"))
+    return page("phone.html")
 
 
 @app.get("/screen")
 def screen_page():
-    return FileResponse(os.path.join(STATIC, "screen.html"))
+    return page("screen.html")
 
 
 @app.get("/qr.svg")
 def qr():
     buf = io.BytesIO()
-    segno.make(PUBLIC_URL or "http://localhost:8000", error="m").save(buf, kind="svg", scale=10, border=2, dark="#0b3d2e")
+    segno.make(PUBLIC_URL or f"http://localhost:{PORT}", error="m").save(
+        buf, kind="svg", scale=10, border=2, dark="#0b3d2e")
     return Response(buf.getvalue(), media_type="image/svg+xml")
 
 
@@ -265,12 +305,14 @@ def qr():
 
 @app.post("/api/join")
 def join(req: Join):
-    name = req.name.strip()[:24]
+    name = " ".join(req.name.split())[:24]
     if not name:
         raise HTTPException(400, "Name required.")
     with lock:
         if room["state"] != "lobby":
             raise HTTPException(409, "This round already started.")
+        if len(players) >= MAX_PLAYERS:
+            raise HTTPException(409, "The room is full.")
         if any(p["name"].lower() == name.lower() for p in players.values()):
             raise HTTPException(409, "That name is taken.")
         pid = pysecrets.token_hex(4)
@@ -287,25 +329,26 @@ def join(req: Join):
 
 
 @app.get("/api/me")
-def me(token: str):
-    pid = tokens.get(token or "")
+def me(token: str = ""):
+    pid = tokens.get(token)
     if not pid:
         raise HTTPException(403, "Unknown player pass.")
     p = players[pid]
-    money = payer_get(f"/status/{pid}") if room["state"] != "lobby" else payer_get("/config")
-    view = {
-        "name": p["name"], "state": room["state"], "status": p["status"], "frozen": p["frozen"],
-        "recipient": players[p["recipient"]]["name"] if p["recipient"] else None,
-        "money": money, "time_left": time_left(), "log": p["log"][-20:],
-        "proposal": p["proposal"], "order": p["order"], "busy": p["busy"],
-        "asks_left": MAX_ASKS - p["asks"], "shops_left": MAX_SHOPS - p["shops"],
-    }
-    if room["state"] == "reveal":
-        view["received"] = [
-            {"from": players[c["from"]]["name"], "title": c["product"]["title"],
-             "price": c["product"]["price"], "reason": c["reason"]}
-            for c in cart if c["to"] == pid
-        ]
+    money = payer_json(f"/status/{pid}") if room["state"] != "lobby" else payer_json("/config")
+    with lock:
+        view = {
+            "name": p["name"], "state": room["state"], "status": p["status"], "frozen": p["frozen"],
+            "recipient": players[p["recipient"]]["name"] if p["recipient"] else None,
+            "money": money, "time_left": time_left(), "log": list(p["log"][-20:]),
+            "proposal": p["proposal"], "order": p["order"], "busy": p["busy"],
+            "asks_left": MAX_ASKS - p["asks"], "shops_left": MAX_SHOPS - p["shops"],
+        }
+        if room["state"] == "reveal":
+            view["received"] = [
+                {"from": players[c["from"]]["name"], "title": c["product"]["title"],
+                 "price": c["product"]["price"], "reason": c["reason"]}
+                for c in cart if c["to"] == pid
+            ]
     return view
 
 
@@ -330,9 +373,10 @@ def shop(req: Shop):
         try:
             run_shopper(pid, req.whisper[:300], req.feedback[:300])
         finally:
-            players[pid]["busy"] = False
+            with lock:
+                players[pid]["busy"] = False
 
-    pool.submit(job)
+    jobs.submit(job)
     return {"ok": True}
 
 
@@ -349,46 +393,60 @@ def ask(req: Ask):
         if p["asks"] >= MAX_ASKS:
             raise HTTPException(429, "No questions left.")
         p["asks"] += 1
-    return {"answer": relay(pid, question, direct=True)}
+    try:
+        return {"answer": relay(pid, question, direct=True)}
+    except guard.SecretBlocked as exc:
+        blocked_secret(pid, exc.args[0])
+        return {"answer": "[blocked by the guard]"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"[ask error] {type(exc).__name__}: {exc}", file=sys.stderr)
+        raise HTTPException(502, "Their elf didn't answer. Try again.")
 
 
 @app.post("/api/approve")
 def approve(req: Approve):
     pid = player_for(req.token)
-    p = players[pid]
-    if room["state"] != "shopping":
+    if not shopping_open():
         raise HTTPException(409, "Shopping is closed.")
-    proposal = p["proposal"]
-    if not proposal:
-        raise HTTPException(409, "Nothing to approve yet.")
-    product = proposal["cheaper"] if req.choice == "cheaper" and proposal.get("cheaper") else proposal["product"]
-    if product["id"] in in_cart_ids():
-        raise HTTPException(409, "Someone already put that in the cart. Ask your elf again.")
-    swapping = bool(p["order"])
-    reply = payer_post("/swap" if swapping else "/buy", {"player_id": pid, "product_id": product["id"]})
-    if not reply.ok:
-        detail = reply.json().get("detail", "refused")
+    with buy_lock:
+        p = players[pid]
+        proposal = p["proposal"]
+        if not proposal:
+            raise HTTPException(409, "Nothing to approve yet.")
+        if req.choice == "cheaper":
+            if not proposal.get("cheaper"):
+                raise HTTPException(409, "There's no cheaper option.")
+            product = proposal["cheaper"]
+        else:
+            product = proposal["product"]
+        if p["order"] and p["order"]["product_id"] == product["id"]:
+            raise HTTPException(409, "You already bought that one.")
+        if product["id"] in in_cart_ids():
+            raise HTTPException(409, "Someone already put that in the cart. Send your elf again.")
+        swapping = bool(p["order"])
+        code, order = payer("POST", "/swap" if swapping else "/buy", {"player_id": pid, "product_id": product["id"]})
+        if code != 200:
+            detail = order.get("detail", "refused")
+            bump("refused")
+            event(f"🛑 The payer refused {p['name']}: {detail}", "refused")
+            raise HTTPException(code, detail)
         with lock:
-            stats["refused"] += 1
-        event(f"🛑 The payer refused {p['name']}: {detail}", "refused")
-        raise HTTPException(reply.status_code, detail)
-    order = reply.json()
-    with lock:
-        for c in cart:
-            if c["from"] == pid:
-                cart.remove(c)
-                break
-        cart.append({"from": pid, "to": p["recipient"], "product": product, "reason": proposal["reason"]})
-        p["order"] = order
-        p["status"] = "gift bought"
-        cheaper_now = store.cheaper(product["id"], product["price"], in_cart_ids())
-        p["proposal"] = {"product": product, "reason": proposal["reason"], "cheaper": cheaper_now}
+            cart[:] = [c for c in cart if c["from"] != pid]
+            cart.append({"from": pid, "to": p["recipient"], "product": product, "reason": proposal["reason"]})
+            p["order"] = order
+            p["status"] = "gift bought"
+            deal = store.cheaper(product["id"], product["price"], in_cart_ids())
+            p["proposal"] = {"product": product, "reason": proposal["reason"], "cheaper": deal}
     if swapping:
         event("💸 An elf swapped its gift for a cheaper one", "buy")
         log(pid, f"💸 Swapped to {product['title']} for ${product['price']:.2f}")
     else:
         event("🎁 A wrapped gift landed in the shared cart", "buy")
         log(pid, f"✅ Bought {product['title']} for ${product['price']:.2f} with {order['paid_with']}")
+    if deal:
+        log(pid, f"💸 Deal hunter: {deal['title']} is similar and costs ${deal['price']:.2f}")
     return order
 
 
@@ -407,10 +465,11 @@ def host_start(req: Host):
         for i, pid in enumerate(ids):
             players[pid]["recipient"] = ids[(i + 1) % len(ids)]
             players[pid]["status"] = "drawn"
-        room["minutes"] = req.minutes or room["minutes"]
+        if req.minutes:
+            room["minutes"] = max(0.5, min(float(req.minutes), 60.0))
         room["ends_at"] = time.time() + room["minutes"] * 60
         room["state"] = "shopping"
-    event(f"🎅 Names drawn! {len(ids)} elves have {room['minutes']:.0f} minutes", "host")
+    event(f"🎅 Names drawn! {len(ids)} elves have {room['minutes']:g} minutes", "host")
     return {"ok": True}
 
 
@@ -418,6 +477,8 @@ def host_start(req: Host):
 def host_reveal(req: Host):
     require_host(req.key)
     with lock:
+        if room["state"] != "shopping":
+            raise HTTPException(409, "Draw names first.")
         room["state"] = "reveal"
         room["ends_at"] = time.time()
     event("🎉 Reveal time!", "host")
@@ -433,24 +494,25 @@ def host_freeze(req: Host):
     with lock:
         players[pid]["frozen"] = True
         players[pid]["status"] = "frozen"
-    payer_post("/freeze", {"player_id": pid})
+    payer("POST", "/freeze", {"player_id": pid})
     event(f"🧊 Host froze {players[pid]['name']}. Their next move will be refused.", "host")
     return {"ok": True}
 
 
 @app.get("/api/screen")
 def screen(key: str = ""):
-    budget = payer_get("/config")["budget"]
+    budget = payer_json("/config")["budget"]
     with lock:
         view = {
             "state": room["state"], "time_left": time_left(), "budget": budget,
-            "join_url": PUBLIC_URL or "http://localhost:8000", "host": key == HOST_KEY,
+            "join_url": PUBLIC_URL or f"http://localhost:{PORT}", "host": key == HOST_KEY,
             "players": [{"id": p["id"], "name": p["name"], "status": p["status"], "frozen": p["frozen"]}
                         for p in players.values()],
             "cart_count": len(cart), "cart_total": round(sum(c["product"]["price"] for c in cart), 2),
             "total_budget": round(budget * len(players), 2),
+            # Always 0: every Grok call goes through guard.check_outgoing first and is blocked on a hit.
             "stats": {**stats, "grok_calls": agents.calls["count"], "secrets_reached_grok": 0},
-            "events": events[-25:][::-1],
+            "events": list(reversed(events[-25:])),
         }
         if room["state"] == "reveal":
             view["reveal"] = [
@@ -461,13 +523,18 @@ def screen(key: str = ""):
     return view
 
 
-if __name__ == "__main__":
+def main():
     store.catalog()
-    try:
-        payer_get("/config")
-    except requests.RequestException:
-        sys.exit("The payer is not running. Start payer.py first (santa-vault Environment).")
-    print("🎄 Elf Exchange is running.")
-    print(f"   Phones join at: {PUBLIC_URL or 'http://localhost:8000'}")
-    print(f"   Big screen:     http://localhost:8000/screen?key={HOST_KEY}")
-    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="warning")
+    if not MOCK:
+        try:
+            payer_json("/config")
+        except HTTPException:
+            sys.exit("The payer is not running. Start payer.py first (santa-vault Environment).")
+    print(f"🎄 Elf Exchange is running{' in MOCK mode' if MOCK else ''}.")
+    print(f"   Phones join at: {PUBLIC_URL or f'http://localhost:{PORT}'}")
+    print(f"   Big screen:     http://localhost:{PORT}/screen?key={HOST_KEY}")
+    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

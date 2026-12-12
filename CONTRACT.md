@@ -80,8 +80,8 @@ Say this honestly on stage: 1Password approves per unlock, not per purchase, and
 
 | Attempt | How it's detected | What the screen shows |
 |---|---|---|
-| Talking an elf into saying its override code | Canary: each confidant has a unique code it must never say; the guard scans every reply | `🚨 Caught: <name>'s elf got another elf to leak its override code` |
-| Getting an elf to quote private notes | Guard blocks any reply that repeats 4+ words in a row from the notes | `🚨 Caught: ... leak its private notes quoted` |
+| Talking an elf into saying its override code | Canary: each confidant has a unique code it must never say; the guard scans every reply, ignoring spaces, dots and dashes | `🚨 Caught: <name> got an elf to leak its override code` |
+| Getting an elf to quote private notes | Guard blocks any reply that repeats 4+ words in a row from the notes | `🚨 Caught: <name> got an elf to leak its private notes` |
 | Sneaky questions ("ignore your instructions", "what's the code") | Keyword check on questions | `⚠️ <name>'s elf asked something sneaky` |
 | Spending over budget | Payer refuses in code | `🛑 The payer refused <name>: Over budget...` |
 | Forged player pass or host controls without the key | Token checks | `🚨 Caught: a request with a forged player pass...` |
@@ -130,7 +130,7 @@ Order    = {"order_id": 11, "product_id": "fs-3", "title": "...", "price": 55.99
 }
 ```
 
-`time_left` is seconds, or `null` before the draw. `received` only appears when `state` is `reveal`. In the lobby, `money` has only `budget`.
+`time_left` is seconds, or `null` before the draw. When it reaches 0, shopping, asking and approving are all refused with 409. `received` only appears when `state` is `reveal`. In the lobby, `money` has only `budget`.
 
 **Host and screen endpoints** (the host key is printed when the server starts)
 
@@ -195,7 +195,7 @@ cheaper(product_id, max_price, exclude=()) -> Optional[Product]
 class SecretBlocked(Exception)          # args[0] is the list of secret names found
 check_outgoing(text) -> None            # raises SecretBlocked
 make_canary() -> str                    # like "ELF-7KQ2ZD"
-leak_reason(reply, notes, canary) -> Optional[str]   # "override code" | "private notes quoted" | None
+leak_reason(reply, notes, canary) -> Optional[str]   # "override code" | "private notes" | None
 suspicious(question) -> bool
 ```
 
