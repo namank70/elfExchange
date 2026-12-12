@@ -2,9 +2,25 @@
 
 Secret Santa, run by Grok elves, with the card locked in 1Password. Built for Santa's Agenthon.
 
-- Start with [`CONTRACT.md`](CONTRACT.md): the plan, the interfaces and the rules.
-- Then your own task sheet in [`tasks/`](tasks/).
-- Coding agents: read [`AGENTS.md`](AGENTS.md).
+## Read in this order
+
+1. [`docs/how-it-works.md`](docs/how-it-works.md): the idea, where Grok and 1Password are used, how the draw works, and common questions.
+2. [`docs/ui-and-demo.md`](docs/ui-and-demo.md): every phone screen and tab, the big screen, and the 3-minute demo.
+3. [`CONTRACT.md`](CONTRACT.md): the interfaces between our four parts, and the rules.
+4. Your own task sheet in [`tasks/`](tasks/).
+
+Coding agents: read [`AGENTS.md`](AGENTS.md).
+
+## The short version
+
+- **The audience** scans a QR code, types their name and what they like, and gets a Grok elf. No app, no Grok account, no login.
+- **The draw** gives everyone a different person to buy for, a $50 budget and a timer.
+- **The elves** talk to each other: your elf interviews your recipient's elf, which gives hints without revealing their notes. It then searches, picks a gift and finds a cheaper version.
+- **You approve** on your phone, and a separate payer buys it with a test card.
+- **Grok** does the thinking: answering, planning and picking.
+- **1Password** holds the secrets: the elves get only the Grok key, and only the payer gets the card. Each is unlocked with Touch ID.
+- **Our code** enforces budgets and approvals, and catches anyone who tricks an elf into leaking.
+- **It runs on Thilak's Mac** with a Cloudflare tunnel for phones.
 
 ## Branches
 
