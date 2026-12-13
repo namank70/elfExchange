@@ -155,5 +155,5 @@ def freeze(req: PlayerOnly):
 
 if __name__ == "__main__":
     store.catalog()
-    print(f"💳 Payer ready on 127.0.0.1:8001 with ${BUDGET:.0f} per player, card ending {LAST4}.")
+    print(f"Payer ready on 127.0.0.1:8001 with ${BUDGET:.0f} per player, card ending {LAST4}.")
     uvicorn.run(app, host="127.0.0.1", port=8001, log_level="warning")

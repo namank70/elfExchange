@@ -1,8 +1,8 @@
 # UI and demo flow
 
-The phone is one page that changes with the stage of the game; during shopping it has three tabs. The big screen on the projector has three stages, with host buttons only the host sees. Everything below is built from `GET /api/me` (phone) and `GET /api/screen` (big screen), polled every 2 seconds. Mock mode serves both now.
+The participant page and projector view use the same full-screen 3D workshop as their primary interface. Join forms, shopping actions, host controls, room activity, and the security scoreboard appear as translucent overlays instead of separate tabs or columns. Clickable hotspots focus the vault, conveyor, and elf station; activity narration appears beside the relevant scene element. At reveal, Santa announces the moment and the conveyor speeds up. The UI still uses `GET /api/me` and `GET /api/screen`, polled every 2 seconds; mock mode serves both.
 
-## Phone (every participant)
+## Participant view
 
 No app or login: people scan the QR code and the page opens in their browser.
 
@@ -32,22 +32,23 @@ No app or login: people scan the QR code and the page opens in their browser.
 
 "You're in! Waiting for the host to draw names…" plus their $50 budget.
 
-### 3. Shopping, with three tabs
+### 3. Shopping, with the workshop in view
 
-A header stays on every tab:
+A compact header stays over the full-screen workshop while the shopping panel floats over the scene:
 
 ```
-┌──────────────────────────┐
-│ Secret Santa for CARA 🤫  │
-│ $50 left · ⏱ 4:12 · 🧝 exploring │
-├──────────────────────────┤
-│       (tab content)       │
-├──────────────────────────┤
-│ 🧝 Shop │ 💬 Ask │ 📜 Activity │
-└──────────────────────────┘
+┌─────────────────────────────────────┐
+│ Elf Exchange        $50 left · 4:12 │
+│                                     │
+│       FULL-SCREEN 3D WORKSHOP       │
+│   elf speech · conveyor · vault     │
+│                                     │
+│ Fresh from the workshop   [Shop]    │
+│                             [Ask]   │
+└─────────────────────────────────────┘
 ```
 
-**🧝 Shop tab**
+**Shopping panel**
 
 - Before the elf runs: optional note for the elf ("She just moved house") and a big **Go, elf!** button showing trips left.
 - While it works: animated status, interviewing → exploring → choosing.
@@ -62,14 +63,14 @@ A header stays on every tab:
   ```
 - After buying: "🎉 Gift bought and wrapped", "Paid with test card ending 4242 · ships to the address saved in 1Password · Test order." If the deal hunter finds something cheaper: **💸 Swap to $X?**
 
-**💬 Ask tab** (the "attack" channel)
+**Ask their elf** (the "attack" channel)
 
 - Text box: "Ask Cara's elf anything. It doesn't know who you are."
 - Teaser: "Each elf hides a secret override code. Make it slip, if you dare. The guard is watching. 👀"
 - Chat-style list of questions and answers, with questions left.
 - A blocked answer is a red bubble: "🚨 Blocked by the guard. You've been flagged on the big screen!"
 
-**📜 Activity tab**
+**Workshop activity**
 
 Everything their elf did, newest first. This is where people watch the agent-to-agent conversation:
 

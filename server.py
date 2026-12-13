@@ -31,6 +31,7 @@ MOCK = os.environ.get("MOCK") == "1"
 
 if MOCK:
     import mock as agents
+    agents.install_catalog()
     fake_payer = mock_payer = agents.FakePayer(float(os.environ.get("ROOM_BUDGET", "50")))
 else:
     import agents
@@ -38,7 +39,8 @@ else:
     if not os.environ.get("XAI_API_KEY"):
         sys.exit("Missing XAI_API_KEY. Start the server with: "
                  "op run --environment <santa-brain ID> -- python3 server.py   (or MOCK=1 for mock mode)")
-    payment_vars = [n for n in ("CARD_NUMBER", "CARD_CVV", "FAKESTORE_PASSWORD", "SHIP_ADDRESS") if os.environ.get(n)]
+    payment_vars = [n for n in ("CARD_NUMBER", "CARD_EXPIRY", "CARD_CVV", "FAKESTORE_USERNAME",
+                               "FAKESTORE_PASSWORD", "SHIP_NAME", "SHIP_ADDRESS") if os.environ.get(n)]
     if payment_vars:
         sys.exit(f"The elf server must not hold payment secrets ({', '.join(payment_vars)}). "
                  "Use the santa-brain Environment.")
@@ -53,6 +55,17 @@ MAX_SHOPS = 3     # elf shopping runs per player
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 app = FastAPI(title="Elf Exchange")
+
+
+@app.middleware("http")
+async def identify_runtime(request, call_next):
+    """Keep mock sessions visibly distinct without changing contract JSON shapes."""
+    response = await call_next(request)
+    response.headers["X-Elf-Exchange-Mode"] = "mock" if MOCK else "live"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 lock = threading.RLock()      # room state
 buy_lock = threading.Lock()   # one purchase at a time, so two people can't buy the same item
 jobs = ThreadPoolExecutor(max_workers=16)     # one per shopping run
@@ -278,7 +291,7 @@ class Host(BaseModel):
 def page(name: str):
     path = os.path.join(STATIC, name)
     if os.path.exists(path):
-        return FileResponse(path)
+        return FileResponse(path, media_type="text/html")
     return HTMLResponse(f"<h1>{name} is coming soon</h1><p>The frontend team is building it. "
                         f"The API is live: see CONTRACT.md.</p>")
 

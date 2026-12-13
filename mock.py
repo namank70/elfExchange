@@ -17,6 +17,34 @@ DELAY = 0.8
 calls = {"count": 0}
 
 
+def install_catalog():
+    """An explicit mock catalog: startup and shopping never need the internet."""
+    gifts = [
+        ("Quilted winter blanket", 32, 4.9, "cozy home", "Soft blanket for cozy weekends"),
+        ("Woven throw blanket", 21, 4.7, "cozy home", "A warm everyday blanket"),
+        ("Cedar insulated bottle", 29, 4.8, "outdoors", "Reusable bottle for mountain hikes"),
+        ("Trail water bottle", 18, 4.6, "outdoors", "Lightweight hiking bottle"),
+        ("Canvas weekend backpack", 38, 4.7, "bags", "A practical backpack bag for adventures"),
+        ("Everyday canvas bag", 24, 4.5, "bags", "A useful bag for everyday errands"),
+        ("Forest fleece jacket", 44, 4.6, "clothing", "A cozy jacket for winter walks"),
+        ("Recycled fleece jacket", 30, 4.4, "clothing", "A soft lightweight jacket"),
+        ("Amber perfume gift set", 35, 4.5, "fragrance", "A small winter perfume treat"),
+        ("Citrus perfume travel set", 22, 4.3, "fragrance", "Travel perfume for a thoughtful treat"),
+        ("Classic everyday watch", 46, 4.4, "accessories", "Simple everyday watch"),
+        ("Minimal canvas watch", 28, 4.2, "accessories", "A useful lightweight watch"),
+        ("Workshop collector watch", 120, 4.9, "accessories", "Over-budget watch for rule checks"),
+    ]
+    with store._lock:
+        store._catalog.clear()
+        store._catalog.update({
+            "fs-" + str(9001 + i): {
+                "id": "fs-" + str(9001 + i), "title": title, "price": float(price),
+                "rating": rating, "category": category, "description": description,
+            }
+            for i, (title, price, rating, category, description) in enumerate(gifts)
+        })
+
+
 # ---------- fake elves (same signatures as agents.py) ----------
 
 def _tick():
